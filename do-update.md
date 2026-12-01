@@ -38,6 +38,15 @@ Trigger every deployment configured for an app:
 node do-update.js zayche-html --host=103.75.197.213
 ```
 
+## Which deployments run
+
+- A GitHub push deploys only the entries whose `branch` equals the pushed
+  branch, whatever the URL says. Other branches, tags and branch deletions get
+  `200` with nothing deployed.
+- `do-update.js` sends no `ref`, so only its URL branch (if any) filters.
+- Deployments run one at a time and are killed after 60 minutes.
+- An entry may set `script` to use something other than `<path>/bin/deploy.sh`.
+
 ## Output
 
 The endpoint returns `202 Accepted` once the deployment is queued. The deploy

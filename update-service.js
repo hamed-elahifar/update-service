@@ -14,6 +14,39 @@ const selectDeployments = (app, branch) =>
     ? app.deployments.filter((deployment) => deployment.branch === branch)
     : app.deployments;
 
+// Branch named by the webhook body. `undefined` = manual trigger (do-update.js),
+// `null` = nothing to deploy (tag, branch deletion, unreadable body).
+const pushedBranch = (rawBody) => {
+  try {
+    const text = rawBody.toString("utf8");
+    const payload = JSON.parse(
+      text.startsWith("payload=")
+        ? new URLSearchParams(text).get("payload")
+        : text,
+    );
+    if (payload.action === "update" && !payload.ref) return undefined;
+    if (payload.deleted || !payload.ref?.startsWith("refs/heads/")) return null;
+    return payload.ref.slice("refs/heads/".length);
+  } catch {
+    return null;
+  }
+};
+
+// A push only deploys the branch that was pushed, whatever the URL says.
+const matchPush = (deployments, pushed) =>
+  pushed === undefined
+    ? deployments
+    : deployments.filter((deployment) => deployment.branch === pushed);
+
+// One deployment at a time: parallel builds exhaust the host's memory and
+// collide on git's index.lock.
+let queue = Promise.resolve();
+const enqueue = (task) => {
+  const run = queue.then(task);
+  queue = run.catch(() => {});
+  return run;
+};
+
 if (process.argv.includes("--self-test")) {
   const assert = require("node:assert/strict");
   const app = {
@@ -22,8 +55,47 @@ if (process.argv.includes("--self-test")) {
 
   assert.deepEqual(selectDeployments(app), app.deployments);
   assert.deepEqual(selectDeployments(app, "develop"), [app.deployments[1]]);
-  console.log("Self-test passed");
-  process.exit(0);
+  const body = (payload) => Buffer.from(JSON.stringify(payload));
+  const develop = body({ ref: "refs/heads/develop" });
+  assert.equal(pushedBranch(develop), "develop");
+  assert.equal(pushedBranch(body({ ref: "refs/heads/feat/x" })), "feat/x");
+  assert.equal(
+    pushedBranch(
+      Buffer.from("payload=" + encodeURIComponent(develop.toString())),
+    ),
+    "develop",
+  );
+  assert.equal(pushedBranch(body({ ref: "refs/tags/v1" })), null);
+  assert.equal(
+    pushedBranch(body({ ref: "refs/heads/master", deleted: true })),
+    null,
+  );
+  assert.equal(pushedBranch(body({})), null);
+  assert.equal(pushedBranch(Buffer.from("nonsense")), null);
+  assert.equal(pushedBranch(body({ action: "update", app: "a" })), undefined);
+  assert.deepEqual(matchPush([{ branch: "master" }], "develop"), []);
+  assert.deepEqual(matchPush(app.deployments, "master"), [app.deployments[0]]);
+  assert.deepEqual(matchPush(app.deployments, undefined), app.deployments);
+
+  const order = [];
+  const step = (name, ms, fail) => () =>
+    new Promise((resolve, reject) =>
+      setTimeout(() => {
+        order.push(name);
+        fail ? reject(new Error(name)) : resolve();
+      }, ms),
+    );
+  Promise.allSettled([
+    enqueue(step("a", 30, true)),
+    enqueue(step("b", 1)),
+  ]).then(([a, b]) => {
+    assert.deepEqual(order, ["a", "b"]);
+    assert.equal(a.status, "rejected");
+    assert.equal(b.status, "fulfilled");
+    console.log("Self-test passed");
+    process.exit(0);
+  });
+  return;
 }
 
 if (sentryDsn) {
@@ -41,7 +113,17 @@ const streamCommand = (command, args, env) => {
   return new Promise((resolve, reject) => {
     console.log(`>>> ${command} ${args.join(" ")}`);
 
-    const result = spawn(command, args, { env: { ...process.env, ...env } });
+    const result = spawn(command, args, {
+      env: { ...process.env, ...env },
+      detached: true, // own process group, so a timeout kills the build too
+    });
+    const timer = setTimeout(
+      () => {
+        console.log(`Deploy timed out, killing: ${args.join(" ")}`);
+        process.kill(-result.pid, "SIGKILL");
+      },
+      60 * 60 * 1000,
+    );
 
     result.stdout.on("data", (data) => {
       process.stdout.write(data);
@@ -52,6 +134,7 @@ const streamCommand = (command, args, env) => {
     });
 
     result.on("close", (code) => {
+      clearTimeout(timer);
       if (code === 0) {
         resolve();
       } else {
@@ -62,7 +145,7 @@ const streamCommand = (command, args, env) => {
 };
 
 const runDeployment = (deployment) => {
-  const deployScript = `${deployment.path}/bin/deploy.sh`;
+  const deployScript = deployment.script || `${deployment.path}/bin/deploy.sh`;
   const args = [deployScript, deployment.branch];
   // `env` lets two checkouts of one repo deploy to different targets — the
   // pm2 app name and port live here, not in the shared ecosystem config.
@@ -126,11 +209,20 @@ const server = http.createServer((req, res) => {
     }
 
     const app = apps.find((candidate) => candidate.name === appName);
-    const deployments = app ? selectDeployments(app, urlBranch) : [];
+    let deployments = app ? selectDeployments(app, urlBranch) : [];
 
     if (!deployments.length) {
       res.writeHead(404, { "Content-Type": "text/plain" });
       res.end("Wrong app name or branch");
+      return;
+    }
+
+    const pushed = pushedBranch(rawBody);
+    deployments = matchPush(deployments, pushed);
+    if (!deployments.length) {
+      console.log(`Ignored push to ${pushed} for ${app.name}`);
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end(`Nothing to deploy for branch: ${pushed}`);
       return;
     }
 
@@ -143,10 +235,12 @@ const server = http.createServer((req, res) => {
     void (async () => {
       try {
         for (const deployment of deployments) {
-          console.log(
-            `Starting deployment ${app.name}:${deployment.branch} (${deployment.path})`,
-          );
-          await runDeployment(deployment);
+          await enqueue(() => {
+            console.log(
+              `Starting deployment ${app.name}:${deployment.branch} (${deployment.path})`,
+            );
+            return runDeployment(deployment);
+          });
         }
         console.log(`Deployment completed for ${app.name}`);
       } catch (error) {
